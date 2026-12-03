@@ -624,10 +624,14 @@ where
                     additional_properties,
                     ..
                 } => {
-                    EnhancedCapabilities::parse(&additional_properties, ENHANCED_VALIDATION)
-                        .map_err(String::into_boxed_str)?;
+                    let publisher =
+                        EnhancedCapabilities::parse(&additional_properties, ENHANCED_VALIDATION)
+                            .map_err(String::into_boxed_str)?;
                     session
-                        .accept_request_with_properties(request_id, enhanced_server_capabilities())
+                        .accept_request_with_properties(
+                            request_id,
+                            connect_result_properties(&publisher),
+                        )
                         .map_err(|error| error.to_string().into_boxed_str())?;
                 }
                 ServerEvent::PublishStreamRequested {
@@ -747,6 +751,21 @@ fn publish_rejection_status(rejection: PublishRejection) -> (&'static str, &'sta
             "NetStream.Publish.Failed",
             "publication service is unavailable",
         ),
+    }
+}
+
+/// Extra properties for the connect `_result`.
+///
+/// State this server's Enhanced RTMP capabilities only to a publisher that
+/// advertised Enhanced RTMP, as the specification has the server answer the
+/// client. Every other publisher gets the plain RTMP 1.0 `_result`: the
+/// Blackmagic ATEM Mini Pro hangs up right after a reply that carries
+/// capability fields it did not ask for, before it asks to publish.
+fn connect_result_properties(publisher: &EnhancedCapabilities) -> rtmpx::amf0::Amf0Object {
+    if publisher.advertises_enhanced_rtmp() {
+        enhanced_server_capabilities()
+    } else {
+        rtmpx::amf0::Amf0Object::new()
     }
 }
 
@@ -1093,6 +1112,290 @@ mod tests {
             }
         }
         (messages, events)
+    }
+
+    /// One command the server wrote back.
+    #[derive(Debug)]
+    struct Reply {
+        name: String,
+        transaction_id: f64,
+        command_object: Amf0Value,
+        arguments: Vec<Amf0Value>,
+    }
+
+    /// A publisher that sends one command at a time through
+    /// `process_session_input`, as an encoder that waits for every reply does.
+    struct Publisher {
+        session: ServerSession,
+        handler: MediaHandler,
+        attempt: Option<oneshot::Receiver<PublishAttempt>>,
+        _reader: IngressReader,
+        encoder: ChunkEncoder,
+        decoder: ContiguousDecoder,
+    }
+
+    impl Publisher {
+        fn new() -> Self {
+            let (handler, attempt, reader) = handler(nz::usize!(1024), 512);
+            Self {
+                session: ServerSession::new(ServerSessionConfig::new())
+                    .expect("session config is valid"),
+                handler,
+                attempt: Some(attempt),
+                _reader: reader,
+                encoder: ChunkEncoder::new(),
+                decoder: ContiguousDecoder::new(),
+            }
+        }
+
+        /// Connects with `properties` added to the connect object.
+        async fn connect(&mut self, properties: Amf0Object) -> Vec<Reply> {
+            let mut command_object = Amf0Object::from([
+                ("app".into(), Amf0Value::Utf8String("live".into())),
+                (
+                    "tcUrl".into(),
+                    Amf0Value::Utf8String("rtmp://ingest/live".into()),
+                ),
+            ]);
+            command_object.extend(properties);
+            self.command(
+                "connect",
+                1.0,
+                Amf0Value::Object(command_object),
+                Vec::new(),
+                0,
+            )
+            .await
+        }
+
+        /// Sends one AMF0 command and returns the commands the server wrote
+        /// back, in order. Admission accepts a `publish`.
+        async fn command(
+            &mut self,
+            name: &str,
+            transaction_id: f64,
+            command_object: Amf0Value,
+            arguments: Vec<Amf0Value>,
+            stream_id: u32,
+        ) -> Vec<Reply> {
+            let message = RtmpMessage::Amf0Command {
+                command_name: name.into(),
+                transaction_id,
+                command_object,
+                additional_arguments: arguments,
+            }
+            .into_raw_message(RtmpTimestamp::new(0), stream_id)
+            .expect("command encodes");
+            let packet = self
+                .encoder
+                .encode(message.as_ref(), rtmpx::EncodeOptions::default())
+                .expect("command serializes");
+            let mut input = Bytes::from(packet.to_vec());
+            let mut written = Vec::new();
+            let process = process_session_input(
+                &mut written,
+                &mut self.session,
+                &mut self.handler,
+                RtmpConfig::default(),
+                &mut input,
+            );
+            let state = if name == "publish" {
+                let attempt = self.attempt.take().expect("one publish per publisher");
+                let admit = async move {
+                    let attempt = attempt.await.expect("publish attempt was delivered");
+                    let (completion_tx, completion_rx) = oneshot::channel();
+                    attempt
+                        .decision
+                        .send(PublishDecision::Accept(completion_tx, None))
+                        .expect("handler still awaits decision");
+                    completion_rx
+                        .await
+                        .expect("completion was sent")
+                        .expect("acceptance completed");
+                };
+                tokio::join!(process, admit).0
+            } else {
+                process.await
+            }
+            .expect("the transport accepts the command");
+            assert!(state.is_open(), "{name} closed the session");
+            self.replies(&written)
+        }
+
+        fn replies(&mut self, written: &[u8]) -> Vec<Reply> {
+            let mut replies = Vec::new();
+            let mut next = self
+                .decoder
+                .get_next_message(written)
+                .expect("server bytes decode");
+            while let Some(payload) = next {
+                match payload.to_rtmp_message().expect("server message decodes") {
+                    RtmpMessage::SetChunkSize { size } => self
+                        .decoder
+                        .set_chunk_size(size as usize)
+                        .expect("chunk size is valid"),
+                    RtmpMessage::Amf0Command {
+                        command_name,
+                        transaction_id,
+                        command_object,
+                        additional_arguments,
+                    } => replies.push(Reply {
+                        name: command_name,
+                        transaction_id,
+                        command_object,
+                        arguments: additional_arguments,
+                    }),
+                    _ => {}
+                }
+                next = self
+                    .decoder
+                    .get_next_message(&[])
+                    .expect("buffered bytes decode");
+            }
+            replies
+        }
+    }
+
+    const ENHANCED_CONNECT_FIELDS: [&str; 4] = [
+        "fourCcList",
+        "videoFourCcInfoMap",
+        "audioFourCcInfoMap",
+        "capsEx",
+    ];
+
+    /// The connect `_result`'s command and info objects. It must be the first
+    /// command the server writes and answer connect's transaction 1.
+    // Transaction ids are small integers, so comparing them exactly is sound.
+    #[allow(clippy::float_cmp)]
+    fn connect_result(replies: &[Reply]) -> (&Amf0Object, &Amf0Object) {
+        let first = replies.first().expect("the server answered connect");
+        assert_eq!(
+            (first.name.as_str(), first.transaction_id),
+            ("_result", 1.0),
+            "the first command must answer connect: {replies:?}"
+        );
+        let Amf0Value::Object(properties) = &first.command_object else {
+            panic!("connect _result has no command object: {first:?}");
+        };
+        let [Amf0Value::Object(info)] = first.arguments.as_slice() else {
+            panic!("connect _result has no info object: {first:?}");
+        };
+        (properties, info)
+    }
+
+    // The publisher drive below is the test: an encoder that waits for each
+    // reply stops at the first one missing. The `_result` stream id is a small
+    // server-assigned integer, and transaction ids are small integers.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
+    #[tokio::test]
+    async fn a_legacy_publisher_gets_plain_replies_through_publish() {
+        let mut publisher = Publisher::new();
+        // What FMLE-style hardware encoders send. `videoFunction` 1 (client
+        // seek) and `audioFunction` are Flash-era, not an Enhanced RTMP
+        // advertisement.
+        let replies = publisher
+            .connect(Amf0Object::from([
+                ("flashVer".into(), Amf0Value::Utf8String("FMLE/3.0".into())),
+                ("audioCodecs".into(), Amf0Value::Number(3575.0)),
+                ("videoCodecs".into(), Amf0Value::Number(252.0)),
+                ("videoFunction".into(), Amf0Value::Number(1.0)),
+                ("audioFunction".into(), Amf0Value::Number(1.0)),
+            ]))
+            .await;
+        let (properties, info) = connect_result(&replies);
+        for field in ENHANCED_CONNECT_FIELDS {
+            assert!(
+                !properties.contains_key(field) && !info.contains_key(field),
+                "the connect _result carries {field}: {replies:?}"
+            );
+        }
+        let mut keys: Vec<&str> = info.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["code", "description", "level", "objectEncoding"]);
+        assert_eq!(
+            info.get("code"),
+            Some(&Amf0Value::Utf8String(
+                "NetConnection.Connect.Success".into()
+            ))
+        );
+
+        for (transaction_id, name) in [(2.0, "releaseStream"), (3.0, "FCPublish")] {
+            let replies = publisher
+                .command(
+                    name,
+                    transaction_id,
+                    Amf0Value::Null,
+                    vec![Amf0Value::Utf8String("camera-key".into())],
+                    0,
+                )
+                .await;
+            assert!(
+                replies
+                    .iter()
+                    .any(|reply| reply.name == "_result" && reply.transaction_id == transaction_id),
+                "{name} got no _result: {replies:?}"
+            );
+        }
+
+        let replies = publisher
+            .command("createStream", 4.0, Amf0Value::Null, Vec::new(), 0)
+            .await;
+        let stream_id = replies
+            .iter()
+            .find_map(|reply| {
+                match (
+                    reply.name.as_str(),
+                    reply.transaction_id,
+                    reply.arguments.as_slice(),
+                ) {
+                    ("_result", 4.0, [Amf0Value::Number(id)]) => Some(*id as u32),
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| panic!("createStream got no stream id: {replies:?}"));
+
+        let replies = publisher
+            .command(
+                "publish",
+                5.0,
+                Amf0Value::Null,
+                vec![
+                    Amf0Value::Utf8String("camera-key".into()),
+                    Amf0Value::Utf8String("live".into()),
+                ],
+                stream_id,
+            )
+            .await;
+        let start = Amf0Value::Utf8String("NetStream.Publish.Start".into());
+        assert!(
+            replies.iter().any(|reply| reply.name == "onStatus"
+                && matches!(
+                    reply.arguments.as_slice(),
+                    [Amf0Value::Object(status)] if status.get("code") == Some(&start)
+                )),
+            "publish did not start: {replies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_enhanced_publisher_gets_the_server_capabilities() {
+        let replies = Publisher::new()
+            .connect(Amf0Object::from([(
+                "fourCcList".into(),
+                Amf0Value::StrictArray(vec![Amf0Value::Utf8String("hvc1".into())]),
+            )]))
+            .await;
+        let (_, info) = connect_result(&replies);
+        for field in ENHANCED_CONNECT_FIELDS {
+            assert!(
+                info.contains_key(field),
+                "the connect _result lacks {field}"
+            );
+        }
     }
 
     // The session drive below is the test: splitting the connect/publish
