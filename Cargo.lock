@@ -2286,9 +2286,9 @@ dependencies = [
 
 [[package]]
 name = "rtmpx"
-version = "3.1.1"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2950dfb8c61a06109f964c5ac48c674d9096b0af041cedc80ac5fc3035eb67f"
+checksum = "dbc93d207b64b6c5f8db152a8e62c1b0330c36a0ce901b0e8c423753eebd1fb2"
 dependencies = [
  "byteorder",
  "bytes",

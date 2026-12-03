@@ -7,6 +7,14 @@ contain breaking changes; they are listed first.
 
 ## [Unreleased]
 
+### Fixed
+
+- A publisher that does not advertise Enhanced RTMP now gets the plain RTMP 1.0 connect `_result`. Rushls sent its Enhanced RTMP capabilities (`fourCcList`, the FourCC info maps and `capsEx`) to every publisher, and the Blackmagic ATEM Mini Pro hangs up right after such a reply. Publishers that advertise Enhanced RTMP still get them.
+
+### Changed
+
+- Build on rtmpx 4.1. RTMP ingest now answers `releaseStream`, `FCPublish` and `FCUnpublish` with `_result`, answers other unknown commands with `_error` instead of no reply, and no longer sends `onBWDone`.
+
 ## [0.3.1] - 2026-11-19
 
 ### Changed
